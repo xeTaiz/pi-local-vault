@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
 
-import localVault from "./index.js";
+import localVault, {
+  VAULT_SUMMARY_SYSTEM_PROMPT,
+  formatGetResult,
+  formatJobStatusResult,
+  formatQueuedJobResult,
+  formatReadResult,
+} from "./index.js";
 
 type RegisteredTool = {
   name: string;
@@ -18,7 +24,12 @@ type RegisteredTool = {
     toolCallId: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
-  ) => Promise<unknown>;
+    onUpdate?: unknown,
+    ctx?: unknown,
+  ) => Promise<{
+    content: Array<{ type: string; text: string }>;
+    details: unknown;
+  }>;
 };
 
 function restoreEnv(name: string, value: string | undefined): void {
@@ -26,8 +37,16 @@ function restoreEnv(name: string, value: string | undefined): void {
   else process.env[name] = value;
 }
 
-const environmentKeys = ["WH_SESSION_ROLE", "LOCAL_VAULT_READONLY", "LOCAL_VAULT_URL", "LOCAL_VAULT_TOKEN_FILE", "LOCAL_VAULT_TAILNET_DNS_SUFFIX"];
-const originalEnvironment = Object.fromEntries(environmentKeys.map((key) => [key, process.env[key]]));
+const environmentKeys = [
+  "WH_SESSION_ROLE",
+  "LOCAL_VAULT_READONLY",
+  "LOCAL_VAULT_URL",
+  "LOCAL_VAULT_TOKEN_FILE",
+  "LOCAL_VAULT_TAILNET_DNS_SUFFIX",
+];
+const originalEnvironment = Object.fromEntries(
+  environmentKeys.map((key) => [key, process.env[key]]),
+);
 beforeEach(() => {
   delete process.env.WH_SESSION_ROLE;
   delete process.env.LOCAL_VAULT_READONLY;
@@ -56,21 +75,29 @@ test("registers the minimal Pi and OMP tool contract", () => {
   const read = tools.get("vault_read");
   assert.ok(read);
   assert.equal(read.loadMode, "essential");
-  assert.deepEqual(
-    Object.keys(read.parameters.properties ?? {}).sort(),
-    ["question", "searchBudget"],
-  );
+  assert.deepEqual(Object.keys(read.parameters.properties ?? {}).sort(), [
+    "detail",
+    "question",
+  ]);
 
   const update = tools.get("vault_update");
   assert.ok(update);
   assert.equal(update.loadMode, "essential");
   assert.ok(update.parameters.required?.includes("context"));
+  assert.ok("targetPath" in (update.parameters.properties ?? {}));
+  assert.match(update.description, /infrastructure/i);
+
+  const get = tools.get("vault_get");
+  assert.ok(get);
+  assert.equal(get.loadMode, undefined);
 
   const jobStatus = tools.get("vault_job_status");
   assert.ok(jobStatus);
   assert.equal(jobStatus.loadMode, undefined);
+
   const research = tools.get("vault_research");
   assert.ok(research);
+  assert.equal(research.loadMode, undefined);
   assert.ok("idempotencyKey" in (research.parameters.properties ?? {}));
 });
 
@@ -90,7 +117,7 @@ test("explicit read-only mode removes writes for an otherwise writable PM", () =
   assert.deepEqual(names, ["vault_read", "vault_get", "vault_job_status"]);
 });
 
-test("sends exact read, get, and update requests", async () => {
+test("sends exact read, get, update, and research requests and returns compact text", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pi-local-vault-"));
   const tokenFile = join(directory, "token");
   await writeFile(tokenFile, "test-token\n", "utf8");
@@ -116,26 +143,100 @@ test("sends exact read, get, and update requests", async () => {
     if (url.endsWith("/v1/updates")) {
       return new Response(JSON.stringify({ error: "compat" }), { status: 404 });
     }
+    if (url.endsWith("/v1/read")) {
+      return new Response(
+        JSON.stringify({
+          schemaVersion: "local-vault.read.v2",
+          retrievalId: "11111111-1111-4111-8111-111111111111",
+          searchBudget: (body as { searchBudget?: string })?.searchBudget ?? "default",
+          candidates: [
+            {
+              nodeId: "N001",
+              path: "projects/local-vault/deployment.md",
+              includedPercent: 40,
+              noteTokens: 1200,
+              maxBm25: 19.5,
+              maxCosine: 0.78,
+              evidenceOmittedByBudget: false,
+            },
+          ],
+          evidence: {
+            text: "duplicate text that must not appear twice",
+            parts: [
+              {
+                partId: "N001.E01",
+                nodeId: "N001",
+                priority: 3,
+                relevance: 0.9123,
+                text: "<!-- path: projects/local-vault/deployment.md; status: verified; updated: 2026-12-19 -->\n## Runtime\nUses llama.cpp d1-2B-Q8_0.",
+              },
+            ],
+          },
+          warnings: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/get")) {
+      return new Response(
+        JSON.stringify({
+          schemaVersion: "local-vault.get.v1",
+          nodeId: "N001",
+          path: "projects/local-vault/deployment.md",
+          status: "verified",
+          contentRevision: "abcdef1234567890",
+          tokens: 1200,
+          markdown: "# Deployment\nFull note body.",
+          candidate: { maxBm25: 19.5 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/update") || url.endsWith("/v1/research")) {
+      return new Response(
+        JSON.stringify({
+          id: "job-123",
+          kind: url.endsWith("/v1/research") ? "research" : "update",
+          state: "queued",
+          request: {
+            instruction: "huge echoed instruction",
+            context: "huge echoed context",
+          },
+          target_path: (body as { targetPath?: string })?.targetPath ?? null,
+        }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      );
+    }
     return new Response(JSON.stringify({ ok: true }), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
   }) as typeof fetch;
 
+  let readDefaultRes;
+  let readDetailedRes;
+  let getRes;
+  let updateRes;
+  let researchRes;
   try {
-    await tools.get("vault_read")?.execute("read", {
+    readDefaultRes = await tools.get("vault_read")?.execute("read1", {
       question: "q",
-      searchBudget: "default",
+      detail: "default",
     });
-    await tools.get("vault_get")?.execute("get", {
+    readDetailedRes = await tools.get("vault_read")?.execute("read2", {
+      question: "q",
+      detail: "detailed",
+    });
+    getRes = await tools.get("vault_get")?.execute("get", {
       retrievalId: "11111111-1111-4111-8111-111111111111",
       nodeId: "N001",
     });
-    await tools.get("vault_update")?.execute("update", {
+    updateRes = await tools.get("vault_update")?.execute("update", {
       instruction: "durable",
       context: "self-contained evidence",
+      targetPath: "projects/local-vault/deployment.md",
     });
-    await tools.get("vault_research")?.execute("research", {
+    researchRes = await tools.get("vault_research")?.execute("research", {
       topic: "Research https://arxiv.org/abs/2601.00001",
       idempotencyKey: "scholar-inbox.abc123",
     });
@@ -143,39 +244,226 @@ test("sends exact read, get, and update requests", async () => {
     globalThis.fetch = originalFetch;
   }
 
-  assert.deepEqual(requests.map((request) => request.url), [
-    "http://127.0.0.1:8088/v1/read",
-    "http://127.0.0.1:8088/v1/get",
-    "http://127.0.0.1:8088/v1/updates",
-    "http://127.0.0.1:8088/v1/update",
-    "http://127.0.0.1:8088/v1/research",
-  ]);
-  assert.deepEqual(requests[0].body, {
-    query: "q",
-    searchBudget: "default",
-  });
-  assert.deepEqual(requests[1].body, {
+  assert.deepEqual(
+    requests.map((request) => request.url),
+    [
+      "http://127.0.0.1:8088/v1/read",
+      "http://127.0.0.1:8088/v1/read",
+      "http://127.0.0.1:8088/v1/get",
+      "http://127.0.0.1:8088/v1/updates",
+      "http://127.0.0.1:8088/v1/update",
+      "http://127.0.0.1:8088/v1/research",
+    ],
+  );
+  assert.deepEqual(requests[0].body, { query: "q", searchBudget: "default" });
+  assert.deepEqual(requests[1].body, { query: "q", searchBudget: "thorough" });
+  assert.deepEqual(requests[2].body, {
     retrievalId: "11111111-1111-4111-8111-111111111111",
     nodeId: "N001",
   });
-  assert.deepEqual(requests[2].body, {
+  assert.deepEqual(requests[3].body, {
     instruction: "durable",
     context: "self-contained evidence",
+    targetPath: "projects/local-vault/deployment.md",
   });
-  assert.deepEqual(requests[3].body, requests[2].body);
-  assert.deepEqual(requests[4].body, {
+  assert.deepEqual(requests[4].body, requests[3].body);
+  assert.deepEqual(requests[5].body, {
     topic: "Research https://arxiv.org/abs/2601.00001",
   });
   assert.equal(
-    new Headers(requests[4].init.headers).get("x-idempotency-key"),
+    new Headers(requests[5].init.headers).get("x-idempotency-key"),
     "scholar-inbox.abc123",
   );
 
-  const firstUpdateHeaders = new Headers(requests[2].init.headers);
-  const compatibilityHeaders = new Headers(requests[3].init.headers);
+  const firstUpdateHeaders = new Headers(requests[3].init.headers);
+  const compatibilityHeaders = new Headers(requests[4].init.headers);
   assert.equal(
     firstUpdateHeaders.get("x-idempotency-key"),
     compatibilityHeaders.get("x-idempotency-key"),
+  );
+
+  // Verify compact read formatting strips BM25/cosine/duplication and exposes d1 relevance
+  const readText = readDefaultRes?.content[0].text ?? "";
+  assert.ok(readText.includes("retrieval: 11111111-1111-4111-8111-111111111111"));
+  assert.ok(
+    readText.includes(
+      "--- [N001] projects/local-vault/deployment.md | relevance: 0.91 | verified | updated: 2026-12-19 | partial (40% of note) ---",
+    ),
+  );
+  assert.ok(readText.includes("Uses llama.cpp d1-2B-Q8_0."));
+  assert.ok(!readText.includes("maxBm25"));
+  assert.ok(!readText.includes("duplicate text"));
+  assert.ok(readText.includes("vault_get"));
+  // Raw rich JSON is preserved on details
+  assert.equal((readDetailedRes?.details as { searchBudget?: string })?.searchBudget, "thorough");
+
+  // Verify raw markdown vault_get formatting
+  const getText = getRes?.content[0].text ?? "";
+  assert.equal(
+    getText,
+    "--- [N001] projects/local-vault/deployment.md | status: verified | rev: abcdef12 | 1200 tok ---\n\n# Deployment\nFull note body.",
+  );
+
+  // Verify queued receipt omits echoed instruction/context
+  const updateText = updateRes?.content[0].text ?? "";
+  assert.equal(updateText, "job: job-123 | state: queued | hint: projects/local-vault/deployment.md");
+  assert.ok(!updateText.includes("huge echoed"));
+  assert.equal(researchRes?.content[0].text, "job: job-123 | state: queued");
+});
+
+test('detail="summary" pipes default excerpts through @smol and cites sources', async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-local-vault-summary-"));
+  const tokenFile = join(directory, "token");
+  await writeFile(tokenFile, "test-token\n", "utf8");
+  process.env.LOCAL_VAULT_URL = "http://127.0.0.1:8088";
+  process.env.LOCAL_VAULT_TOKEN_FILE = tokenFile;
+
+  const tools = new Map<string, RegisteredTool>();
+  localVault({
+    registerTool(tool: RegisteredTool) {
+      tools.set(tool.name, tool);
+    },
+  } as never);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        schemaVersion: "local-vault.read.v2",
+        retrievalId: "22222222-2222-4222-8222-222222222222",
+        searchBudget: "default",
+        candidates: [
+          {
+            nodeId: "N002",
+            path: "projects/local-vault/deployment.md",
+            includedPercent: 55,
+          },
+        ],
+        evidence: {
+          text: "",
+          parts: [
+            {
+              partId: "N002.E01",
+              nodeId: "N002",
+              priority: 3,
+              relevance: 0.87,
+              text: "## Runtime\nRuns LiquidAI/d1-2B-GGUF:Q8_0 on llama.cpp with n_slots=1.",
+            },
+          ],
+        },
+        warnings: [],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )) as typeof fetch;
+
+  let capturedSystemPrompt = "";
+  let capturedUserPrompt = "";
+  let capturedMaxTokens = 0;
+  const fakeCtx = {
+    models: {
+      resolve(spec: string) {
+        if (spec === "@smol") return { provider: "stencil", id: "deepseek-v4.1-flash" };
+        return undefined;
+      },
+    },
+    modelRegistry: {
+      async complete(
+        _model: unknown,
+        context: { systemPrompt: string; messages: Array<{ content: string }> },
+        options: { maxTokens?: number },
+      ) {
+        capturedSystemPrompt = context.systemPrompt;
+        capturedUserPrompt = context.messages[0].content;
+        capturedMaxTokens = options.maxTokens ?? 0;
+        return {
+          stopReason: "stop",
+          content: [
+            {
+              type: "text",
+              text: "Personal Local Vault runs LiquidAI/d1-2B-GGUF:Q8_0 on llama.cpp with n_slots=1 [N002].",
+            },
+          ],
+        };
+      },
+    },
+  };
+
+  try {
+    const result = await tools.get("vault_read")?.execute(
+      "sum1",
+      { question: "Which model runs Local Vault?", detail: "summary" },
+      undefined,
+      undefined,
+      fakeCtx,
+    );
+    const text = result?.content[0].text ?? "";
+    assert.equal(capturedSystemPrompt, VAULT_SUMMARY_SYSTEM_PROMPT);
+    assert.equal(capturedMaxTokens, 1000);
+    assert.ok(capturedUserPrompt.includes("Which model runs Local Vault?"));
+    assert.ok(capturedUserPrompt.includes("LiquidAI/d1-2B-GGUF:Q8_0"));
+    assert.ok(
+      text.includes(
+        "retrieval: 22222222-2222-4222-8222-222222222222 (summary via stencil/deepseek-v4.1-flash)",
+      ),
+    );
+    assert.ok(text.includes("Personal Local Vault runs LiquidAI/d1-2B-GGUF:Q8_0"));
+    assert.ok(text.includes("- [N002] projects/local-vault/deployment.md (relevance: 0.87)"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("compact formatters handle empty reads, queued jobs, and job status", () => {
+  const emptyRead = formatReadResult({
+    retrievalId: "33333333-3333-4333-8333-333333333333",
+    searchBudget: "default",
+    candidates: [{ nodeId: "N001", path: "a.md", leafAction: "zero" }],
+    evidence: { text: "", parts: [] },
+    warnings: [],
+  });
+  assert.equal(
+    emptyRead,
+    'retrieval: 33333333-3333-4333-8333-333333333333\nNo relevant excerpts found.\nTry detail="detailed" if broader search coverage is needed.',
+  );
+
+  assert.equal(
+    formatQueuedJobResult({ id: "abc", state: "queued", request: { context: "big" } }),
+    "job: abc | state: queued",
+  );
+
+  assert.equal(
+    formatJobStatusResult({
+      id: "abc",
+      kind: "update",
+      state: "failed",
+      attempt_count: 3,
+      request: { context: "big" },
+      error: "rate limited",
+    }),
+    "job: abc | kind: update | state: failed | attempts: 3\nerror: rate limited",
+  );
+
+  assert.equal(
+    formatJobStatusResult({
+      id: "abc",
+      kind: "update",
+      state: "completed",
+      attempt_count: 1,
+      result: {
+        contentRevision: "1234567890abcdef",
+        changedPaths: ["projects/local-vault/deployment.md"],
+      },
+    }),
+    "job: abc | kind: update | state: completed | attempts: 1\nrev: 1234567890ab\nchanged: projects/local-vault/deployment.md",
+  );
+
+  assert.equal(
+    formatGetResult({
+      nodeId: "N003",
+      path: "notes/x.md",
+      markdown: "# X\nHello.",
+    }),
+    "--- [N003] notes/x.md ---\n\n# X\nHello.",
   );
 });
 

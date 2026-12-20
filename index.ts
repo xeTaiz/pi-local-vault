@@ -8,8 +8,47 @@ import { Type } from "typebox";
 
 const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_ERROR_BODY_CHARS = 2_000;
+const SUMMARY_MAX_TOKENS = 1_000;
+
+export const VAULT_SUMMARY_SYSTEM_PROMPT = `You distill retrieved Knowledge Vault excerpts into a concise, accurate answer for another engineering agent.
+
+Rules:
+- Use ONLY facts present in the supplied excerpts. Never invent, extrapolate, or fill gaps from general knowledge.
+- Answer the user's question directly and concisely; stay well under 1,000 tokens.
+- Preserve exact file paths, commands, ports, version numbers, model IDs, dates, thresholds, and caveats (such as provisional, outdated, unverified, or not-yet-implemented status).
+- If the excerpts conflict, state both claims with their dates or sources rather than silently picking one.
+- If the excerpts do not answer part or all of the question, state explicitly what is missing.
+- Cite supporting nodes inline as [N001] (matching the excerpt headers). Do not add a separate bibliography; the caller appends the source list.
+- Output plain Markdown with no preamble or meta-commentary.`;
 
 type JsonPayload = null | boolean | number | string | JsonPayload[] | { [key: string]: JsonPayload };
+
+type JsonObject = { [key: string]: JsonPayload };
+
+type ReadDetail = "summary" | "default" | "detailed";
+
+type RuntimeModel = {
+  provider?: string;
+  id?: string;
+};
+
+type RuntimeContext = {
+  models?: {
+    resolve?: (spec: string) => RuntimeModel | undefined;
+  };
+  modelRegistry?: {
+    complete?: (
+      model: RuntimeModel,
+      context: {
+        systemPrompt: string;
+        messages: Array<{ role: "user"; content: string; timestamp: number }>;
+      },
+      options?: Record<string, unknown>,
+    ) => Promise<unknown>;
+    getApiKey?: (model: RuntimeModel) => Promise<string | undefined>;
+    resolveModelHeaders?: (model: RuntimeModel, signal?: AbortSignal) => Promise<Record<string, string> | undefined>;
+  };
+};
 
 class RemoteVaultHttpError extends Error {
   constructor(
@@ -20,6 +59,18 @@ class RemoteVaultHttpError extends Error {
     super(message);
     this.name = "RemoteVaultHttpError";
   }
+}
+
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 function isTailnetIpv4(hostname: string): boolean {
@@ -205,9 +256,344 @@ async function submitUpdate(args: unknown, signal?: AbortSignal): Promise<JsonPa
   }
 }
 
-function toolResult(payload: JsonPayload) {
+function parseLeadingCommentMeta(text: string): {
+  status?: string;
+  updated?: string;
+  body: string;
+} {
+  const match = text.match(/^<!--\s*([^>]+?)\s*-->\r?\n+/);
+  if (!match) return { body: text.trimEnd() };
+  const fields: Record<string, string> = {};
+  for (const segment of match[1].split(";")) {
+    const colon = segment.indexOf(":");
+    if (colon === -1) continue;
+    const key = segment.slice(0, colon).trim().toLowerCase();
+    const value = segment.slice(colon + 1).trim();
+    if (key && value) fields[key] = value;
+  }
   return {
-    content: [{ type: "text" as const, text: typeof payload === "string" ? payload : JSON.stringify(payload, null, 2) }],
+    status: fields.status,
+    updated: fields.updated,
+    body: text.slice(match[0].length).trimEnd(),
+  };
+}
+
+function formatRelevance(part: JsonObject): string | undefined {
+  const relevance = asNumber(part.relevance);
+  if (relevance !== undefined) return `relevance: ${relevance.toFixed(2)}`;
+  const priority = asNumber(part.priority);
+  if (priority !== undefined) return `priority: ${priority}/3`;
+  return undefined;
+}
+
+type ReadSourceEntry = {
+  nodeId: string;
+  path: string;
+  bestRelevance?: number;
+  bestPriority?: number;
+  partialPercent?: number;
+};
+
+function collectReadStructure(payload: JsonObject) {
+  const retrievalId = asString(payload.retrievalId);
+  const searchBudget = asString(payload.searchBudget);
+  const warnings = Array.isArray(payload.warnings)
+    ? payload.warnings.filter((w): w is string => typeof w === "string" && w.length > 0)
+    : [];
+  const candidatesByNode = new Map<string, JsonObject>();
+  const omittedCandidates: JsonObject[] = [];
+  if (Array.isArray(payload.candidates)) {
+    for (const candidate of payload.candidates) {
+      if (!isObject(candidate)) continue;
+      const nodeId = asString(candidate.nodeId);
+      if (nodeId) candidatesByNode.set(nodeId, candidate);
+      if (candidate.evidenceOmittedByBudget === true) omittedCandidates.push(candidate);
+    }
+  }
+  const evidence = isObject(payload.evidence) ? payload.evidence : undefined;
+  const parts = Array.isArray(evidence?.parts)
+    ? evidence.parts.filter((part): part is JsonObject => isObject(part))
+    : [];
+  return { retrievalId, searchBudget, warnings, candidatesByNode, omittedCandidates, parts };
+}
+
+export function formatReadResult(payload: JsonPayload): string {
+  if (!isObject(payload)) {
+    return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  }
+  const { retrievalId, searchBudget, warnings, candidatesByNode, omittedCandidates, parts } =
+    collectReadStructure(payload);
+
+  const lines: string[] = [];
+  if (retrievalId) lines.push(`retrieval: ${retrievalId}`);
+  if (warnings.length > 0) lines.push(`warnings: ${warnings.join("; ")}`);
+
+  if (parts.length === 0) {
+    lines.push("No relevant excerpts found.");
+    if (searchBudget === "default") {
+      lines.push('Try detail="detailed" if broader search coverage is needed.');
+    }
+    return lines.join("\n");
+  }
+
+  let hasPartial = false;
+  for (const part of parts) {
+    const nodeId = asString(part.nodeId) ?? "N000";
+    const candidate = candidatesByNode.get(nodeId);
+    const path = asString(candidate?.path) ?? "unknown";
+    const rawText = asString(part.text) ?? "";
+    const { status, updated, body } = parseLeadingCommentMeta(rawText);
+
+    const meta: string[] = [];
+    const rel = formatRelevance(part);
+    if (rel) meta.push(rel);
+    if (status) meta.push(status);
+    if (updated) meta.push(`updated: ${updated}`);
+    const pct = asNumber(candidate?.includedPercent);
+    if (pct !== undefined && pct < 100) {
+      hasPartial = true;
+      meta.push(`partial (${pct}% of note)`);
+    }
+
+    const metaSuffix = meta.length > 0 ? ` | ${meta.join(" | ")}` : "";
+    lines.push("", `--- [${nodeId}] ${path}${metaSuffix} ---`, body);
+  }
+
+  if (omittedCandidates.length > 0) {
+    hasPartial = true;
+    lines.push("", "Omitted by token budget:");
+    for (const candidate of omittedCandidates) {
+      const nodeId = asString(candidate.nodeId) ?? "N000";
+      const path = asString(candidate.path) ?? "unknown";
+      const tokens = asNumber(candidate.noteTokens);
+      const tokenSuffix = tokens !== undefined ? ` (${tokens} tok)` : "";
+      lines.push(`- [${nodeId}] ${path}${tokenSuffix}`);
+    }
+  }
+
+  if (hasPartial && retrievalId) {
+    lines.push(
+      "",
+      `Partial notes above: fetch a full note only if needed via vault_get(retrievalId="${retrievalId}", nodeId="N...").`,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function collectSourcesForSummary(payload: JsonObject): ReadSourceEntry[] {
+  const { candidatesByNode, parts } = collectReadStructure(payload);
+  const byNode = new Map<string, ReadSourceEntry>();
+  for (const part of parts) {
+    const nodeId = asString(part.nodeId) ?? "N000";
+    const candidate = candidatesByNode.get(nodeId);
+    const path = asString(candidate?.path) ?? "unknown";
+    const rel = asNumber(part.relevance);
+    const prio = asNumber(part.priority);
+    const pct = asNumber(candidate?.includedPercent);
+    const existing = byNode.get(nodeId);
+    if (!existing) {
+      byNode.set(nodeId, {
+        nodeId,
+        path,
+        bestRelevance: rel,
+        bestPriority: prio,
+        partialPercent: pct !== undefined && pct < 100 ? pct : undefined,
+      });
+    } else {
+      if (rel !== undefined && (existing.bestRelevance === undefined || rel > existing.bestRelevance)) {
+        existing.bestRelevance = rel;
+      }
+      if (prio !== undefined && (existing.bestPriority === undefined || prio > existing.bestPriority)) {
+        existing.bestPriority = prio;
+      }
+    }
+  }
+  return [...byNode.values()];
+}
+
+export function formatSummaryResult(
+  payload: JsonObject,
+  summaryText: string,
+  modelLabel: string,
+): string {
+  const { retrievalId, warnings } = collectReadStructure(payload);
+  const sources = collectSourcesForSummary(payload);
+  const lines: string[] = [];
+  if (retrievalId) lines.push(`retrieval: ${retrievalId} (summary via ${modelLabel})`);
+  if (warnings.length > 0) lines.push(`warnings: ${warnings.join("; ")}`);
+  lines.push("", summaryText.trim());
+  if (sources.length > 0) {
+    lines.push("", 'Sources (use vault_get or detail="default" for verbatim text):');
+    for (const source of sources) {
+      const score =
+        source.bestRelevance !== undefined
+          ? `relevance: ${source.bestRelevance.toFixed(2)}`
+          : source.bestPriority !== undefined
+            ? `priority: ${source.bestPriority}/3`
+            : undefined;
+      const suffix = score ? ` (${score})` : "";
+      lines.push(`- [${source.nodeId}] ${source.path}${suffix}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function extractAssistantText(message: unknown): string | undefined {
+  if (!isObject(message)) return undefined;
+  if (message.stopReason === "error") {
+    const err = asString(message.errorMessage) ?? "model returned error";
+    throw new Error(err);
+  }
+  if (!Array.isArray(message.content)) return undefined;
+  const chunks: string[] = [];
+  for (const block of message.content) {
+    if (isObject(block) && block.type === "text" && typeof block.text === "string") {
+      chunks.push(block.text);
+    }
+  }
+  const combined = chunks.join("\n").trim();
+  return combined.length > 0 ? combined : undefined;
+}
+
+async function summarizeWithSmolModel(
+  question: string,
+  compactExcerpts: string,
+  ctx: RuntimeContext | undefined,
+  signal?: AbortSignal,
+): Promise<{ text: string; modelLabel: string } | undefined> {
+  const resolver = ctx?.models?.resolve;
+  const registry = ctx?.modelRegistry;
+  if (!resolver || !registry) return undefined;
+
+  const model = resolver("@smol") ?? resolver("@tiny");
+  if (!model) return undefined;
+
+  const modelLabel =
+    model.provider && model.id ? `${model.provider}/${model.id}` : model.id ?? "@smol";
+  const promptContext = {
+    systemPrompt: VAULT_SUMMARY_SYSTEM_PROMPT,
+    messages: [
+      {
+        role: "user" as const,
+        content: `Question:\n${question}\n\nRetrieved Vault excerpts:\n${compactExcerpts}`,
+        timestamp: Date.now(),
+      },
+    ],
+  };
+
+  if (typeof registry.complete === "function") {
+    const response = await registry.complete(model, promptContext, {
+      maxTokens: SUMMARY_MAX_TOKENS,
+      toolChoice: "none",
+      signal,
+    });
+    const text = extractAssistantText(response);
+    return text ? { text, modelLabel } : undefined;
+  }
+
+  let completeSimple:
+    | ((
+        model: RuntimeModel,
+        context: typeof promptContext,
+        options?: Record<string, unknown>,
+      ) => Promise<unknown>)
+    | undefined;
+  try {
+    // Literal specifier is required so OMP's extension loader rewrites it to the host runtime copy;
+    // dynamic import keeps standalone Pi / Node test runs working where @oh-my-pi/pi-ai is absent.
+    // @ts-expect-error -- provided at runtime by host OMP, not installed as an npm dependency.
+    const piAi = (await import("@oh-my-pi/pi-ai")) as {
+      completeSimple?: typeof completeSimple;
+    };
+    completeSimple = piAi.completeSimple;
+  } catch {
+    return undefined;
+  }
+  if (typeof completeSimple !== "function") return undefined;
+
+  const apiKey = typeof registry.getApiKey === "function" ? await registry.getApiKey(model) : undefined;
+  const headers =
+    typeof registry.resolveModelHeaders === "function"
+      ? await registry.resolveModelHeaders(model, signal)
+      : undefined;
+
+  const response = await completeSimple(model, promptContext, {
+    apiKey,
+    headers,
+    maxTokens: SUMMARY_MAX_TOKENS,
+    toolChoice: "none",
+    signal,
+  });
+  const text = extractAssistantText(response);
+  return text ? { text, modelLabel } : undefined;
+}
+
+export function formatGetResult(payload: JsonPayload): string {
+  if (!isObject(payload)) {
+    return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  }
+  const nodeId = asString(payload.nodeId) ?? "N000";
+  const path = asString(payload.path) ?? "unknown";
+  const status = asString(payload.status);
+  const rev = asString(payload.contentRevision)?.slice(0, 8);
+  const tokens = asNumber(payload.tokens);
+  const markdown = asString(payload.markdown);
+  if (markdown === undefined) {
+    return JSON.stringify(payload, null, 2);
+  }
+  const meta: string[] = [];
+  if (status) meta.push(`status: ${status}`);
+  if (rev) meta.push(`rev: ${rev}`);
+  if (tokens !== undefined) meta.push(`${tokens} tok`);
+  const metaSuffix = meta.length > 0 ? ` | ${meta.join(" | ")}` : "";
+  return `--- [${nodeId}] ${path}${metaSuffix} ---\n\n${markdown}`;
+}
+
+export function formatQueuedJobResult(payload: JsonPayload): string {
+  if (!isObject(payload)) {
+    return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  }
+  const id = asString(payload.id);
+  const state = asString(payload.state);
+  if (!id || !state) return JSON.stringify(payload, null, 2);
+  const target = asString(payload.target_path);
+  const targetSuffix = target ? ` | hint: ${target}` : "";
+  return `job: ${id} | state: ${state}${targetSuffix}`;
+}
+
+export function formatJobStatusResult(payload: JsonPayload): string {
+  if (!isObject(payload)) {
+    return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  }
+  const id = asString(payload.id);
+  const state = asString(payload.state);
+  if (!id || !state) return JSON.stringify(payload, null, 2);
+  const kind = asString(payload.kind);
+  const attempts = asNumber(payload.attempt_count);
+  const parts = [`job: ${id}`];
+  if (kind) parts.push(`kind: ${kind}`);
+  parts.push(`state: ${state}`);
+  if (attempts !== undefined) parts.push(`attempts: ${attempts}`);
+
+  const lines = [parts.join(" | ")];
+  const result = isObject(payload.result) ? payload.result : undefined;
+  const rev = asString(result?.contentRevision);
+  if (rev) lines.push(`rev: ${rev.slice(0, 12)}`);
+  if (Array.isArray(result?.changedPaths) && result.changedPaths.length > 0) {
+    const changed = result.changedPaths.filter((item): item is string => typeof item === "string");
+    if (changed.length > 0) lines.push(`changed: ${changed.join(", ")}`);
+  }
+  const target = asString(payload.target_path);
+  if (target) lines.push(`hint: ${target}`);
+  const error = asString(payload.error);
+  if (error) lines.push(`error: ${error}`);
+  return lines.join("\n");
+}
+
+function formattedToolResult(text: string, payload: JsonPayload) {
+  return {
+    content: [{ type: "text" as const, text }],
     details: payload,
   };
 }
@@ -216,68 +602,133 @@ const updateContext = Type.String({
   minLength: 1,
   maxLength: 65_536,
   description:
-    "Self-contained evidence and surrounding facts needed to curate the update correctly without access to the caller's conversation, workspace, or unstated context.",
+    "Self-contained facts, evidence, and surrounding context (the Vault curator cannot see your conversation or workspace).",
 });
-const optionalUpdateTargetPath = Type.Optional(Type.String({
-  minLength: 1,
-  maxLength: 1_024,
-  description:
-    "Placement suggestion only. Use when a prior vault_get identified the specific relevant or stale note; otherwise omit and let the writer navigate.",
-}));
+const optionalUpdateTargetPath = Type.Optional(
+  Type.String({
+    minLength: 1,
+    maxLength: 1_024,
+    description:
+      "Optional non-binding placement hint naming a Vault-relative note or folder path (e.g. a path returned by vault_read).",
+  }),
+);
+
 // OMP consumes loadMode; standard Pi safely ignores the extra runtime property.
 // Spreading it avoids requiring standard Pi's ToolDefinition type to declare it.
 const essentialToolPresentation = { loadMode: "essential" as const };
-
 
 export default function remoteVault(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "vault_read",
     label: "Read Remote Vault",
     ...essentialToolPresentation,
-    description: "Retrieve relevant context from the authenticated Knowledge Vault. Use it as the first source whenever a task may depend on prior project knowledge, decisions, research, infrastructure, discussions, or user context. Ask a focused question; use thorough only when broader coverage is necessary.",
+    description:
+      "Query the Knowledge Vault for prior project knowledge, decisions, architecture, infrastructure, research, or user context. Check it first whenever a task may depend on prior context.",
     parameters: Type.Object(
       {
-        question: Type.String({ minLength: 1, maxLength: 32_768 }),
-        searchBudget: Type.Optional(
-          Type.Union([Type.Literal("default"), Type.Literal("thorough")]),
+        question: Type.String({
+          minLength: 1,
+          maxLength: 32_768,
+          description: "Focused question to answer from the Vault.",
+        }),
+        detail: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal("summary"),
+              Type.Literal("default"),
+              Type.Literal("detailed"),
+            ],
+            {
+              description:
+                'Response depth (default "default"): "summary" distills default excerpts into a concise <1,000-token answer; "default" returns verbatim excerpts with paths and relevance; "detailed" widens search budget for broader verbatim excerpts.',
+            },
+          ),
         ),
       },
       { additionalProperties: false },
     ),
-    async execute(_toolCallId, args, signal) {
-      const { question, ...options } = args;
-      return toolResult(await request("POST", "/v1/read", { query: question, ...options }, signal));
+    async execute(_toolCallId, args, signal, _onUpdate, ctx) {
+      const detail: ReadDetail = args.detail ?? "default";
+      const searchBudget = detail === "detailed" ? "thorough" : "default";
+      const payload = await request(
+        "POST",
+        "/v1/read",
+        { query: args.question, searchBudget },
+        signal,
+      );
+
+      const compactText = formatReadResult(payload);
+      if (detail !== "summary" || !isObject(payload)) {
+        return formattedToolResult(compactText, payload);
+      }
+
+      const { parts } = collectReadStructure(payload);
+      if (parts.length === 0) {
+        return formattedToolResult(compactText, payload);
+      }
+
+      try {
+        const summarized = await summarizeWithSmolModel(
+          args.question,
+          compactText,
+          ctx as unknown as RuntimeContext | undefined,
+          signal,
+        );
+        if (summarized) {
+          return formattedToolResult(
+            formatSummaryResult(payload, summarized.text, summarized.modelLabel),
+            payload,
+          );
+        }
+        return formattedToolResult(
+          `${compactText}\n\n(Note: summary model @smol was unavailable; returned compact default excerpts.)`,
+          payload,
+        );
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        return formattedToolResult(
+          `${compactText}\n\n(Note: summary generation failed: ${reason}; returned compact default excerpts.)`,
+          payload,
+        );
+      }
     },
   });
 
   pi.registerTool({
     name: "vault_get",
     label: "Fetch Bound Vault Note",
-    description: "Fetch one full canonical note previously surfaced by `vault_read`. Use sparingly and only when that node is highly relevant and the returned excerpts omit context essential to the current task. Do not browse, enumerate, or fetch merely because a candidate looks related. Both IDs must come from the same unexpired `vault_read`.",
+    description:
+      "Fetch one full canonical note from a recent vault_read by retrievalId and nodeId when partial excerpts omit essential context.",
     parameters: Type.Object(
       {
         retrievalId: Type.String({ format: "uuid" }),
-        nodeId: Type.String({ pattern: "^N\\\\d{3,}$" }),
+        nodeId: Type.String({ pattern: "^N\\d{3,}$" }),
       },
       { additionalProperties: false },
     ),
     async execute(_toolCallId, args, signal) {
-      return toolResult(await request("POST", "/v1/get", args, signal));
+      const payload = await request("POST", "/v1/get", args, signal);
+      return formattedToolResult(formatGetResult(payload), payload);
     },
   });
 
   pi.registerTool({
     name: "vault_job_status",
     label: "Remote Vault Job Status",
-    description: "Administrative diagnostic for Local Vault maintenance and debugging only. Poll one durable update or research job by its service-issued identifier; do not use during ordinary knowledge retrieval or project work.",
+    description:
+      "Check the state, changed paths, or error of a queued vault_update or vault_research job by jobId (for maintenance and debugging).",
     parameters: Type.Object(
       { jobId: Type.String({ minLength: 1, maxLength: 256 }) },
       { additionalProperties: false },
     ),
     async execute(_toolCallId, args, signal) {
-      return toolResult(
-        await request("GET", `/v1/jobs/${encodeURIComponent(args.jobId)}`, undefined, signal),
+      const payload = await request(
+        "GET",
+        `/v1/jobs/${encodeURIComponent(args.jobId)}`,
+        undefined,
+        signal,
       );
+      return formattedToolResult(formatJobStatusResult(payload), payload);
     },
   });
 
@@ -286,13 +737,15 @@ export default function remoteVault(pi: ExtensionAPI): void {
       name: "vault_update",
       label: "Update Durable Vault Knowledge",
       ...essentialToolPresentation,
-      description: "Save or revise durable knowledge in the remote Vault. Use when you identify new durable facts, decisions, discussions, research findings, or major project updates, especially when earlier Vault retrieval omitted relevant information. Supply self-contained instruction and context sufficient for curation without access to your conversation or workspace. Do not use for temporary symptoms, task state, or raw chronology.",
+      description:
+        "Save or update durable knowledge in the Knowledge Vault (asynchronous). Use liberally whenever you uncover meaningful insights, clean solutions to tricky problems, architecture or design decisions, research findings, or infrastructure/deployment changes so future sessions stay current. Keep infrastructure details up to date here. Only store durable knowledge; omit transient symptoms, task progress logs, and raw chronology.",
       parameters: Type.Object(
         {
           instruction: Type.String({
             minLength: 1,
             maxLength: 65_536,
-            description: "State exactly what durable knowledge should be added, corrected, reconciled, or reorganized and why it matters.",
+            description:
+              "What durable knowledge to add, revise, or reconcile, and why it matters.",
           }),
           context: updateContext,
           targetPath: optionalUpdateTargetPath,
@@ -300,42 +753,46 @@ export default function remoteVault(pi: ExtensionAPI): void {
         { additionalProperties: false },
       ),
       async execute(_toolCallId, args, signal) {
-        return toolResult(await submitUpdate(args, signal));
+        const payload = await submitUpdate(args, signal);
+        return formattedToolResult(formatQueuedJobResult(payload), payload);
       },
     });
 
     pi.registerTool({
       name: "vault_research",
       label: "Research Durable Vault Knowledge",
-      description: "Research and save durable, future-useful knowledge in the remote Vault. Do not use for transient debugging, one-off symptoms, or task logs; keep those in project-local Markdown inside the project's working directory. Returns the asynchronous Vault job identifier/state.",
+      description:
+        "Queue an asynchronous web research job that curates durable, future-useful findings into the Knowledge Vault.",
       parameters: Type.Object(
         {
           topic: Type.String({
             minLength: 1,
             maxLength: 32_768,
-            description: "A durable research question whose findings are likely to remain useful beyond the current task.",
-          }),
-          idempotencyKey: Type.Optional(Type.String({
-            minLength: 1,
-            maxLength: 256,
-            pattern: "^[A-Za-z0-9._:-]+$",
             description:
-              "Stable caller key for unattended ingestion retries. Omit for ordinary interactive research.",
-          })),
+              "A durable research question whose findings will remain useful beyond the current task.",
+          }),
+          idempotencyKey: Type.Optional(
+            Type.String({
+              minLength: 1,
+              maxLength: 256,
+              pattern: "^[A-Za-z0-9._:-]+$",
+              description:
+                "Stable caller key for unattended ingestion retries. Omit for ordinary interactive research.",
+            }),
+          ),
         },
         { additionalProperties: false },
       ),
       async execute(_toolCallId, args, signal) {
         const { idempotencyKey, ...payload } = args;
-        return toolResult(
-          await request(
-            "POST",
-            "/v1/research",
-            payload,
-            signal,
-            idempotencyKey ?? randomUUID(),
-          ),
+        const response = await request(
+          "POST",
+          "/v1/research",
+          payload,
+          signal,
+          idempotencyKey ?? randomUUID(),
         );
+        return formattedToolResult(formatQueuedJobResult(response), response);
       },
     });
   }
