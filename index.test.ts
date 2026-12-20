@@ -398,7 +398,7 @@ test('detail="summary" pipes default excerpts through @smol and cites sources', 
     );
     const text = result?.content[0].text ?? "";
     assert.equal(capturedSystemPrompt, VAULT_SUMMARY_SYSTEM_PROMPT);
-    assert.equal(capturedMaxTokens, 1000);
+    assert.equal(capturedMaxTokens, 2500);
     assert.ok(capturedUserPrompt.includes("Which model runs Local Vault?"));
     assert.ok(capturedUserPrompt.includes("LiquidAI/d1-2B-GGUF:Q8_0"));
     assert.ok(

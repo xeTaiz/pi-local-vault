@@ -8,7 +8,9 @@ import { Type } from "typebox";
 
 const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_ERROR_BODY_CHARS = 2_000;
-const SUMMARY_MAX_TOKENS = 1_000;
+// Generous ceiling so reasoning-enabled @smol models do not exhaust maxTokens
+// on internal thinking before finishing a <1,000-token visible summary.
+const SUMMARY_MAX_TOKENS = 2_500;
 
 export const VAULT_SUMMARY_SYSTEM_PROMPT = `You distill retrieved Knowledge Vault excerpts into a concise, accurate answer for another engineering agent.
 
@@ -522,6 +524,7 @@ async function summarizeWithSmolModel(
     apiKey,
     headers,
     maxTokens: SUMMARY_MAX_TOKENS,
+    reasoning: "minimal",
     toolChoice: "none",
     signal,
   });
