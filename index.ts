@@ -455,7 +455,11 @@ function extractAssistantText(message: unknown): string | undefined {
     }
   }
   const combined = chunks.join("\n").trim();
-  return combined.length > 0 ? combined : undefined;
+  if (combined.length === 0) return undefined;
+  if (message.stopReason === "length") {
+    return `${combined}\n\n(Note: summary truncated at output token limit; use detail="default" or vault_get for full text.)`;
+  }
+  return combined;
 }
 
 async function summarizeWithSmolModel(
