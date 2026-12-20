@@ -528,7 +528,6 @@ async function summarizeWithSmolModel(
     apiKey,
     headers,
     maxTokens: SUMMARY_MAX_TOKENS,
-    reasoning: "minimal",
     toolChoice: "none",
     signal,
   });

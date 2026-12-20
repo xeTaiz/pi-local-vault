@@ -408,6 +408,26 @@ test('detail="summary" pipes default excerpts through @smol and cites sources', 
     );
     assert.ok(text.includes("Personal Local Vault runs LiquidAI/d1-2B-GGUF:Q8_0"));
     assert.ok(text.includes("- [N002] projects/local-vault/deployment.md (relevance: 0.87)"));
+
+    const truncatedCtx = {
+      models: { resolve: () => ({ provider: "stencil", id: "deepseek-v4.1-flash" }) },
+      modelRegistry: {
+        complete: async () => ({
+          stopReason: "length",
+          content: [{ type: "text", text: "Partial summary text" }],
+        }),
+      },
+    };
+    const truncated = await tools.get("vault_read")?.execute(
+      "call-summary-trunc",
+      { question: "Which model runs Local Vault?", detail: "summary" },
+      undefined,
+      undefined,
+      truncatedCtx,
+    );
+    const truncText = truncated?.content[0].text ?? "";
+    assert.ok(truncText.includes("Partial summary text"));
+    assert.ok(truncText.includes("summary truncated at output token limit"));
   } finally {
     globalThis.fetch = originalFetch;
   }
