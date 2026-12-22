@@ -6,6 +6,12 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+import {
+  type AutoExtractContext,
+  type AutoExtractMode,
+  createAutoExtractController,
+} from "./auto_extract.js";
+
 const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_ERROR_BODY_CHARS = 2_000;
 // Generous ceiling so reasoning-enabled @smol models do not exhaust maxTokens
@@ -781,7 +787,41 @@ export default function remoteVault(pi: ExtensionAPI): void {
     },
   });
 
-  if (process.env.LOCAL_VAULT_READONLY !== "1" && process.env.WH_SESSION_ROLE?.trim() !== "task") {
+  const canWrite =
+    process.env.LOCAL_VAULT_READONLY !== "1" && process.env.WH_SESSION_ROLE?.trim() !== "task";
+
+  const autoExtract = canWrite
+    ? createAutoExtractController({
+        async readVault(question, signal) {
+          const { body: text, headers } = await requestRaw(
+            "POST",
+            "/v1/read",
+            { query: question, searchBudget: "default", detail: "default" },
+            signal,
+            undefined,
+            "text/plain",
+          );
+          const retrievalId = headers.get("x-retrieval-id") ?? undefined;
+          return { text, retrievalId };
+        },
+        async queueUpdate(body, idempotencyKey, signal) {
+          const payload = await request(
+            "POST",
+            "/v1/updates",
+            body,
+            signal,
+            idempotencyKey,
+          );
+          if (!isObject(payload)) return {};
+          return {
+            id: asString(payload.id),
+            state: asString(payload.state),
+          };
+        },
+      })
+    : undefined;
+
+  if (canWrite) {
     pi.registerTool({
       name: "vault_update",
       label: "Update Durable Vault Knowledge",
@@ -803,6 +843,10 @@ export default function remoteVault(pi: ExtensionAPI): void {
       ),
       async execute(_toolCallId, args, signal) {
         const payload = await submitUpdate(args, signal);
+        autoExtract?.recordPriorUpdate({
+          targetPath: asString(args.targetPath),
+          instruction: args.instruction,
+        });
         return formattedToolResult(formatQueuedJobResult(payload), payload);
       },
     });
@@ -843,6 +887,92 @@ export default function remoteVault(pi: ExtensionAPI): void {
         );
         return formattedToolResult(formatQueuedJobResult(response), response);
       },
+    });
+  }
+
+  if (autoExtract && typeof pi.registerCommand === "function") {
+    pi.registerCommand("vault-auto-extract", {
+      description: "Toggle automatic durable-knowledge extraction (on|off|dry-run|status|run)",
+      async handler(args, ctx) {
+        const runtimeCtx = ctx as unknown as AutoExtractContext;
+        const cmd = (args ?? "").trim().toLowerCase();
+        if (!cmd || cmd === "status") {
+          runtimeCtx.ui?.notify?.(await autoExtract.statusText(), "info");
+          return;
+        }
+        if (cmd === "on" || cmd === "off" || cmd === "dry-run") {
+          const updated = await autoExtract.setMode(cmd as AutoExtractMode);
+          runtimeCtx.ui?.notify?.(
+            `Vault auto-extract set to ${updated.mode} (saved to ${updated.settingsFile})`,
+            "info",
+          );
+          return;
+        }
+        if (cmd === "run") {
+          const res = await autoExtract.trigger("manual", undefined, runtimeCtx, { force: true });
+          if (!res) {
+            runtimeCtx.ui?.notify?.("Vault auto-extract: no new turns to analyze.", "info");
+            return;
+          }
+          const summary =
+            `Vault auto-extract (${res.mode}): ${res.chunksEvaluated} chunk(s), ` +
+            `${res.chunksPassed} passed, ${res.draftsExtracted} draft(s), ` +
+            `${res.queued} queued, ${res.logged} logged, ${res.dropped} dropped` +
+            (res.errors.length > 0 ? `, ${res.errors.length} error(s)` : "");
+          runtimeCtx.ui?.notify?.(summary, res.errors.length > 0 ? "warning" : "info");
+          return;
+        }
+        runtimeCtx.ui?.notify?.(
+          "Usage: /vault-auto-extract [on|off|dry-run|status|run]",
+          "warning",
+        );
+      },
+    });
+  }
+
+  if (autoExtract && typeof pi.on === "function") {
+    pi.on("session_start", (_event, ctx) => {
+      autoExtract.syncSession(ctx as unknown as AutoExtractContext, true);
+    });
+
+    // OMP 19.4.10 emits session_switch (absent from Pi's ExtensionAPI event union).
+    const onUntyped = pi.on.bind(pi) as (
+      event: string,
+      handler: (event: unknown, ctx: unknown) => unknown,
+    ) => void;
+    onUntyped("session_switch", (_event, ctx) => {
+      autoExtract.clearIdleTimer();
+      autoExtract.syncSession(ctx as unknown as AutoExtractContext, true);
+    });
+
+    pi.on("session_before_compact", (event, ctx) => {
+      const entries =
+        isObject(event) && Array.isArray(event.branchEntries)
+          ? event.branchEntries
+          : undefined;
+      void autoExtract.trigger("compact", entries, ctx as unknown as AutoExtractContext);
+    });
+
+    pi.on("session_before_switch", (_event, ctx) => {
+      autoExtract.clearIdleTimer();
+      void autoExtract.trigger("switch", undefined, ctx as unknown as AutoExtractContext);
+    });
+
+    pi.on("agent_start", () => {
+      autoExtract.clearIdleTimer();
+    });
+
+    pi.on("agent_end", (event, ctx) => {
+      // OMP 19.4.10 emits agent_end (no agent_settled) and sets willContinue=true when more turns are queued.
+      if (isObject(event) && event.willContinue === true) {
+        return;
+      }
+      void autoExtract.scheduleIdle(ctx as unknown as AutoExtractContext);
+    });
+
+    pi.on("session_shutdown", async (_event, ctx) => {
+      autoExtract.clearIdleTimer();
+      await autoExtract.trigger("shutdown", undefined, ctx as unknown as AutoExtractContext);
     });
   }
 }

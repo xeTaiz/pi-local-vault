@@ -9,7 +9,7 @@
     "url": "git+https://github.com/xeTaiz/pi-local-vault.git"
   },
   "scripts": {
-    "test": "tsx --test index.test.ts",
+    "test": "tsx --test index.test.ts auto_extract.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -27,6 +27,10 @@ Set:
 - `LOCAL_VAULT_TOKEN_FILE` — bearer-token file; defaults to `~/.config/pi/local-vault.token`.
 - `LOCAL_VAULT_TAILNET_DNS_SUFFIX` — optional trusted MagicDNS/Headscale suffix, for example `hs.d0me.xyz`.
 - `LOCAL_VAULT_SUMMARY_MODEL` — defaults to `server` (the appliance summarizes and returns compact text). Set a model role such as `@smol` or `@tiny` to fetch default excerpts as plain text and distill `detail="summary"` client-side instead.
+- `LOCAL_VAULT_AUTO_EXTRACT` — overrides persisted auto-extract mode (`off`, `dry-run`, or `on`). Defaults to `dry-run`.
+- `LOCAL_VAULT_AUTO_EXTRACT_THRESHOLD` — probability threshold for `@judge` durability and novelty gates (default `0.65`).
+- `LOCAL_VAULT_AUTO_EXTRACT_LOG` — JSONL log path for decisions and dry-run candidates (default `~/.local/state/pi-local-vault/auto-extract.jsonl`).
+- `LOCAL_VAULT_SETTINGS_FILE` — persisted extension settings path (default `~/.config/pi/local-vault-settings.json`).
 - `LOCAL_VAULT_READONLY=1` — omit `vault_update` and `vault_research` registration.
 - `WH_SESSION_ROLE=task` — always omit both writes, even if the read-only flag is
   absent or `0`. PM, orchestrator, and ordinary sessions retain writes unless
@@ -50,6 +54,21 @@ Read-only registration retains `vault_read`, `vault_get`, and the read-only
 `vault_job_status` diagnostic. This is a tool-surface restriction, not a substitute
 for a service-side read-scoped token: arbitrary HTTP clients with a broader token
 still possess that token's service permissions.
+
+## Auto-Extract
+
+Writable sessions register `/vault-auto-extract [on|off|dry-run|status|run]` and
+hook `session_start`, `session_switch`, `session_before_compact`,
+`session_before_switch`, `agent_start`, `agent_end` (skipping `willContinue: true`),
+and `session_shutdown`.
+
+Each pass chunks unanalyzed turns (redacting secrets and keeping a compact list of
+prior `vault_update` calls), runs a `@judge` durability `bool` gate per chunk,
+extracts self-contained `{question, instruction, context}` drafts with `@tiny`
+(never guessing `targetPath`), queries `POST /v1/read` for each draft, and runs a
+second `@judge` call for novelty (`bool`) plus optional `targetPath` (`choice` over
+retrieved note paths and `"omit"`). Mode defaults to `dry-run`, logging candidates
+to JSONL without queueing updates until switched to `on`.
 
 ## Development
 
