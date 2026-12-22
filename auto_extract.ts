@@ -74,7 +74,9 @@ export type AutoExtractContext = {
     resolve?: (spec: string) => RuntimeModel | undefined;
   };
   modelRegistry?: {
-    getAvailable?: () => RuntimeModel[];
+    getAvailable?: (mode?: "chat" | "all") => RuntimeModel[];
+    find?: (provider: string, id: string) => RuntimeModel | undefined;
+    awaitInitialBackgroundRefresh?: () => Promise<void>;
     getApiKey?: (model: RuntimeModel) => Promise<string | undefined>;
     getApiKeyAndHeaders?: (
       model: RuntimeModel,
@@ -95,6 +97,32 @@ export type AutoExtractContext = {
   ui?: RuntimeUI;
   sessionManager?: SessionManagerLike;
 };
+
+async function findConfiguredJudgeModel(
+  registry: NonNullable<AutoExtractContext["modelRegistry"]>,
+  isNative: (m: RuntimeModel | undefined) => m is RuntimeModel,
+): Promise<RuntimeModel | undefined> {
+  if (typeof registry.find !== "function") return undefined;
+  let selector: string | undefined;
+  try {
+    const raw = await readFile(join(homedir(), ".omp", "agent", "config.yml"), "utf8");
+    const match = raw.match(/^\s*judge:\s*["']?([^"'\s#]+)["']?/m);
+    selector = match?.[1]?.trim();
+  } catch {
+    return undefined;
+  }
+  if (!selector || selector.startsWith("@")) return undefined;
+  const slash = selector.indexOf("/");
+  if (slash <= 0) return undefined;
+  const provider = selector.slice(0, slash);
+  const id = selector.slice(slash + 1).replace(/:[^:/]+$/, "");
+  let found = registry.find(provider, id);
+  if (!found && typeof registry.awaitInitialBackgroundRefresh === "function") {
+    await registry.awaitInitialBackgroundRefresh();
+    found = registry.find(provider, id);
+  }
+  return isNative(found) ? found : undefined;
+}
 
 export async function resolveModelAuth(
   registry: NonNullable<AutoExtractContext["modelRegistry"]>,
@@ -687,14 +715,19 @@ export async function runNativeJudge(
   const isJudgmentApi = piAi.isJudgmentApi as ((api: unknown) => boolean) | undefined;
 
   const roleJudge = resolver("@judge");
-  const nativeAvailable =
-    typeof isJudgmentApi === "function"
-      ? registry.getAvailable?.().find((m) => isJudgmentApi(m.api))
-      : undefined;
+  // OMP 19.4.10's getAvailable() defaults to "chat" and hides native judgment models (e.g. stencil/jev-latest).
+  const isNative = (m: RuntimeModel | undefined): m is RuntimeModel =>
+    Boolean(m) && typeof isJudgmentApi === "function" && isJudgmentApi(m?.api);
+  let allModels = registry.getAvailable?.("all") ?? [];
+  if (allModels.every((m) => !isNative(m)) && typeof registry.awaitInitialBackgroundRefresh === "function") {
+    await registry.awaitInitialBackgroundRefresh();
+    allModels = registry.getAvailable?.("all") ?? allModels;
+  }
+  const configuredJudge = await findConfiguredJudgeModel(registry, isNative);
+  const nativeAvailable = allModels.find(isNative);
   const model =
-    (roleJudge && typeof isJudgmentApi === "function" && isJudgmentApi(roleJudge.api)
-      ? roleJudge
-      : undefined) ??
+    configuredJudge ??
+    (isNative(roleJudge) ? roleJudge : undefined) ??
     nativeAvailable ??
     roleJudge ??
     resolver("@tiny") ??
@@ -769,7 +802,7 @@ export async function runNativeJudge(
     },
   });
   const response = await judge.judge(payload, { signal });
-  return { ...response, model: response.model ?? `text:${modelLabel}` };
+  return { ...response, model: `text:${response.model ?? modelLabel}` };
 }
 
 export async function runTinyDraftExtractor(
