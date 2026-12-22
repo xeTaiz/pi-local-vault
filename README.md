@@ -24,7 +24,7 @@ Confirm `omp plugin list` reports `pi-local-vault@0.1.4` before launching task a
 Set:
 
 - `LOCAL_VAULT_URL` — appliance base URL; defaults to `http://127.0.0.1:8088`.
-- `LOCAL_VAULT_TOKEN_FILE` — bearer-token file; defaults to `~/.config/pi/local-vault.token`.
+- `LOCAL_VAULT_TOKEN_FILE` — bearer-token file; defaults to `$AGENT_SECRETS_DIR/shared/local-vault.token` (or `~/.config/agent-secrets/shared/local-vault.token` when `AGENT_SECRETS_DIR` is unset).
 - `LOCAL_VAULT_TAILNET_DNS_SUFFIX` — optional trusted MagicDNS/Headscale suffix, for example `hs.d0me.xyz`.
 - `LOCAL_VAULT_SUMMARY_MODEL` — defaults to `server` (the appliance summarizes and returns compact text). Set a model role such as `@smol` or `@tiny` to fetch default excerpts as plain text and distill `detail="summary"` client-side instead.
 - `LOCAL_VAULT_AUTO_EXTRACT` — overrides persisted auto-extract mode (`off`, `dry-run`, or `on`). Defaults to `dry-run`.

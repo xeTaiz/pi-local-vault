@@ -110,8 +110,9 @@ function isTailnetDnsName(hostname: string, suffix: string | undefined): boolean
 
 function remoteConfig(): { baseUrl: string; tokenFile: string } {
   const configuredUrl = process.env.LOCAL_VAULT_URL ?? "http://127.0.0.1:8088";
+  const secretsDir = process.env.AGENT_SECRETS_DIR || join(homedir(), ".config", "agent-secrets");
   const tokenFile =
-    process.env.LOCAL_VAULT_TOKEN_FILE ?? join(homedir(), ".config", "pi", "local-vault.token");
+    process.env.LOCAL_VAULT_TOKEN_FILE || join(secretsDir, "shared", "local-vault.token");
 
   let url: URL;
   try {
