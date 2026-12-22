@@ -75,6 +75,9 @@ export type AutoExtractContext = {
   };
   modelRegistry?: {
     getApiKey?: (model: RuntimeModel) => Promise<string | undefined>;
+    getApiKeyAndHeaders?: (
+      model: RuntimeModel,
+    ) => Promise<{ ok?: boolean; apiKey?: string; headers?: Record<string, string> } | undefined>;
     complete?: (
       model: RuntimeModel,
       context: {
@@ -91,6 +94,27 @@ export type AutoExtractContext = {
   ui?: RuntimeUI;
   sessionManager?: SessionManagerLike;
 };
+
+export async function resolveModelAuth(
+  registry: NonNullable<AutoExtractContext["modelRegistry"]>,
+  model: RuntimeModel,
+  signal?: AbortSignal,
+): Promise<{ apiKey?: string; headers?: Record<string, string> }> {
+  // Prefer OMP's getApiKeyAndHeaders so provider-level headers (e.g. models.json) are included.
+  if (typeof registry.getApiKeyAndHeaders === "function") {
+    const auth = await registry.getApiKeyAndHeaders(model);
+    if (auth?.ok) {
+      return { apiKey: auth.apiKey, headers: auth.headers };
+    }
+    return {};
+  }
+  const apiKey = typeof registry.getApiKey === "function" ? await registry.getApiKey(model) : undefined;
+  const headers =
+    typeof registry.resolveModelHeaders === "function"
+      ? await registry.resolveModelHeaders(model, signal)
+      : undefined;
+  return { apiKey, headers };
+}
 
 export type AutoExtractDecision = {
   timestamp: string;
@@ -645,9 +669,9 @@ export async function runNativeJudge(
   if (!resolver || !registry) {
     throw new Error("OMP model resolver/registry unavailable for @judge.");
   }
-  const model = resolver("@judge");
+  const model = resolver("@judge") ?? resolver("@tiny") ?? resolver("@smol");
   if (!model) {
-    throw new Error("Model role @judge is not configured.");
+    throw new Error("Model role @judge (and fallbacks @tiny/@smol) is not configured.");
   }
 
   let piAi: Record<string, unknown>;
@@ -689,11 +713,7 @@ export async function runNativeJudge(
     throw new Error("@oh-my-pi/pi-ai does not export judgeQuestions.");
   }
 
-  const apiKey = typeof registry.getApiKey === "function" ? await registry.getApiKey(model) : undefined;
-  const headers =
-    typeof registry.resolveModelHeaders === "function"
-      ? await registry.resolveModelHeaders(model, signal)
-      : undefined;
+  const { apiKey, headers } = await resolveModelAuth(registry, model, signal);
   const payload = {
     state,
     questions: judgeQuestions(questions),
@@ -795,11 +815,7 @@ export async function runTinyDraftExtractor(
     throw new Error("@oh-my-pi/pi-ai does not export completeSimple.");
   }
 
-  const apiKey = typeof registry.getApiKey === "function" ? await registry.getApiKey(model) : undefined;
-  const headers =
-    typeof registry.resolveModelHeaders === "function"
-      ? await registry.resolveModelHeaders(model, signal)
-      : undefined;
+  const { apiKey, headers } = await resolveModelAuth(registry, model, signal);
 
   const response = await completeSimple(model, promptContext, {
     apiKey,
@@ -848,7 +864,6 @@ export async function runAutoExtractPass(input: {
   };
 
   const workingPriors = [...priorUpdates];
-  const priorText = formatPriorUpdates(workingPriors);
 
   try {
     ctx?.ui?.setStatus?.(
@@ -861,10 +876,10 @@ export async function runAutoExtractPass(input: {
       if (result.queued + result.logged >= settings.maxUpdatesPerPass) break;
       result.chunksEvaluated += 1;
 
-      // Stage 1: native @judge durability gate (bool).
+      // Stage 1: native @judge durability gate (bool). Recompute inside loop so later chunks see earlier queued updates.
       const durabilityState = [
         "Prior vault_update calls already made in this session:",
-        priorText,
+        formatPriorUpdates(workingPriors),
         "",
         "Session chunk:",
         chunk.text,

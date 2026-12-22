@@ -17,6 +17,7 @@ import {
   readBoolProbability,
   readChoiceSelection,
   redactSecrets,
+  resolveModelAuth,
   runAutoExtractPass,
   saveAutoExtractMode,
   loadAutoExtractSettings,
@@ -404,4 +405,81 @@ test("controller ignores agent_end with willContinue=true and advances cursor af
   const second = await controller.trigger("compact", sampleEntries, ctx);
   assert.equal(second, undefined);
   assert.equal(judgeCount, 1);
+});
+
+test("later chunks in the same pass see updates queued by earlier chunks", async () => {
+  const bigPad = "x".repeat(7_000);
+  const twoChunkEntries = [
+    { id: "c1", type: "message", message: { role: "user", content: `Chunk 1: ${bigPad}` } },
+    { id: "c2", type: "message", message: { role: "user", content: `Chunk 2: ${bigPad}` } },
+  ];
+  const durabilityStates: string[] = [];
+
+  const res = await runAutoExtractPass({
+    entries: twoChunkEntries,
+    priorUpdates: [],
+    sessionId: "sess-multi",
+    settings: makeSettings({ mode: "on" }),
+    deps: {
+      async judge(state, questions) {
+        if ("durable" in questions) {
+          durabilityStates.push(state);
+          return { answers: { durable: { bool: 0.9 } } };
+        }
+        return { answers: { shouldUpdate: { bool: 0.9 }, targetPath: { choice: "notes/a.md" } } };
+      },
+      async extractDrafts(chunkText) {
+        if (chunkText.includes("Chunk 1")) {
+          return [{ question: "q1", instruction: "Queued from chunk 1", context: "ctx1" }];
+        }
+        return [];
+      },
+      async readVault() {
+        return { text: '[N001] "notes/a.md"\nExisting.' };
+      },
+      async queueUpdate() {
+        return { id: "job-1", state: "queued" };
+      },
+    },
+  });
+
+  assert.equal(res.queued, 1);
+  assert.equal(durabilityStates.length, 2);
+  assert.doesNotMatch(durabilityStates[0] ?? "", /Queued from chunk 1/);
+  assert.match(durabilityStates[1] ?? "", /\[notes\/a\.md\] Queued from chunk 1/);
+});
+
+test("resolveModelAuth prefers getApiKeyAndHeaders over legacy methods", async () => {
+  let legacyCalled = false;
+  const auth = await resolveModelAuth(
+    {
+      async getApiKeyAndHeaders() {
+        return { ok: true, apiKey: "k-new", headers: { "X-Custom": "1" } };
+      },
+      async getApiKey() {
+        legacyCalled = true;
+        return "k-old";
+      },
+      async resolveModelHeaders() {
+        legacyCalled = true;
+        return { "X-Old": "1" };
+      },
+    },
+    { provider: "9router", id: "cc/claude-haiku-5-5" },
+  );
+  assert.equal(legacyCalled, false);
+  assert.deepEqual(auth, { apiKey: "k-new", headers: { "X-Custom": "1" } });
+
+  const fallback = await resolveModelAuth(
+    {
+      async getApiKey() {
+        return "k-legacy";
+      },
+      async resolveModelHeaders() {
+        return { "X-Legacy": "1" };
+      },
+    },
+    { provider: "openai", id: "gpt" },
+  );
+  assert.deepEqual(fallback, { apiKey: "k-legacy", headers: { "X-Legacy": "1" } });
 });
