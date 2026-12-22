@@ -74,6 +74,7 @@ export type AutoExtractContext = {
     resolve?: (spec: string) => RuntimeModel | undefined;
   };
   modelRegistry?: {
+    getAvailable?: () => RuntimeModel[];
     getApiKey?: (model: RuntimeModel) => Promise<string | undefined>;
     getApiKeyAndHeaders?: (
       model: RuntimeModel,
@@ -122,6 +123,7 @@ export type AutoExtractDecision = {
   mode: AutoExtractMode;
   chunkId: string;
   stage: "durability" | "novelty" | "queued" | "dry-run" | "dropped";
+  judgeModel?: string;
   durabilityScore?: number;
   shouldUpdateScore?: number;
   targetPath?: string;
@@ -669,10 +671,6 @@ export async function runNativeJudge(
   if (!resolver || !registry) {
     throw new Error("OMP model resolver/registry unavailable for @judge.");
   }
-  const model = resolver("@judge") ?? resolver("@tiny") ?? resolver("@smol");
-  if (!model) {
-    throw new Error("Model role @judge (and fallbacks @tiny/@smol) is not configured.");
-  }
 
   let piAi: Record<string, unknown>;
   try {
@@ -687,6 +685,25 @@ export async function runNativeJudge(
     | ((q: Record<string, NativeQuestion>) => unknown)
     | undefined;
   const isJudgmentApi = piAi.isJudgmentApi as ((api: unknown) => boolean) | undefined;
+
+  const roleJudge = resolver("@judge");
+  const nativeAvailable =
+    typeof isJudgmentApi === "function"
+      ? registry.getAvailable?.().find((m) => isJudgmentApi(m.api))
+      : undefined;
+  const model =
+    (roleJudge && typeof isJudgmentApi === "function" && isJudgmentApi(roleJudge.api)
+      ? roleJudge
+      : undefined) ??
+    nativeAvailable ??
+    roleJudge ??
+    resolver("@tiny") ??
+    resolver("@smol");
+  if (!model) {
+    throw new Error("Model role @judge (and native/chat fallbacks) is not configured.");
+  }
+  const modelLabel =
+    model.provider && model.id ? `${model.provider}/${model.id}` : model.id ?? "unknown";
   const createNativeJudge = piAi.createNativeJudge as
     | ((
         model: RuntimeModel,
@@ -721,7 +738,8 @@ export async function runNativeJudge(
 
   if (typeof isJudgmentApi === "function" && isJudgmentApi(model.api) && typeof createNativeJudge === "function") {
     const judge = createNativeJudge(model, { apiKey, headers });
-    return await judge.judge(payload, { signal });
+    const response = await judge.judge(payload, { signal });
+    return { ...response, model: response.model ?? modelLabel };
   }
 
   if (typeof TextJudge !== "function" || typeof completeSimple !== "function") {
@@ -750,7 +768,8 @@ export async function runNativeJudge(
       return { text: extractAssistantText(msg), usage: msg?.usage };
     },
   });
-  return await judge.judge(payload, { signal });
+  const response = await judge.judge(payload, { signal });
+  return { ...response, model: response.model ?? `text:${modelLabel}` };
 }
 
 export async function runTinyDraftExtractor(
@@ -886,6 +905,7 @@ export async function runAutoExtractPass(input: {
       ].join("\n");
 
       let durabilityScore: number;
+      let judgeModel: string | undefined;
       try {
         const res = await deps.judge(
           durabilityState,
@@ -894,6 +914,7 @@ export async function runAutoExtractPass(input: {
           signal,
         );
         durabilityScore = readBoolProbability(res.answers?.durable);
+        judgeModel = res.model;
       } catch (error) {
         result.errors.push(`durability(${chunk.id}): ${error instanceof Error ? error.message : String(error)}`);
         continue;
@@ -907,6 +928,7 @@ export async function runAutoExtractPass(input: {
           mode: settings.mode,
           chunkId: chunk.id,
           stage: "dropped",
+          judgeModel,
           durabilityScore,
           reason: `durability ${durabilityScore.toFixed(2)} < ${settings.threshold.toFixed(2)}`,
         });
@@ -980,9 +1002,11 @@ export async function runAutoExtractPass(input: {
 
         let shouldUpdateScore: number;
         let selectedPath: string | undefined;
+        let noveltyJudgeModel = judgeModel;
         try {
           const res = await deps.judge(noveltyState, noveltyQuestions, ctx, signal);
           shouldUpdateScore = readBoolProbability(res.answers?.shouldUpdate);
+          if (res.model) noveltyJudgeModel = res.model;
           if (retrievedPaths.length > 0) {
             const picked = readChoiceSelection(res.answers?.targetPath, pathOptions);
             if (picked && picked !== "omit") selectedPath = picked;
@@ -1000,6 +1024,7 @@ export async function runAutoExtractPass(input: {
             mode: settings.mode,
             chunkId: chunk.id,
             stage: "dropped",
+            judgeModel: noveltyJudgeModel,
             durabilityScore,
             shouldUpdateScore,
             retrievedPaths,
@@ -1020,6 +1045,7 @@ export async function runAutoExtractPass(input: {
             mode: settings.mode,
             chunkId: chunk.id,
             stage: "dry-run",
+            judgeModel: noveltyJudgeModel,
             durabilityScore,
             shouldUpdateScore,
             targetPath: selectedPath,
@@ -1053,6 +1079,7 @@ export async function runAutoExtractPass(input: {
             mode: settings.mode,
             chunkId: chunk.id,
             stage: "queued",
+            judgeModel: noveltyJudgeModel,
             durabilityScore,
             shouldUpdateScore,
             targetPath: selectedPath,
