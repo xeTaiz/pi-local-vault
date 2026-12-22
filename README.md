@@ -26,6 +26,7 @@ Set:
 - `LOCAL_VAULT_URL` — appliance base URL; defaults to `http://127.0.0.1:8088`.
 - `LOCAL_VAULT_TOKEN_FILE` — bearer-token file; defaults to `~/.config/pi/local-vault.token`.
 - `LOCAL_VAULT_TAILNET_DNS_SUFFIX` — optional trusted MagicDNS/Headscale suffix, for example `hs.d0me.xyz`.
+- `LOCAL_VAULT_SUMMARY_MODEL` — defaults to `server` (the appliance summarizes and returns compact text). Set a model role such as `@smol` or `@tiny` to fetch default excerpts as plain text and distill `detail="summary"` client-side instead.
 - `LOCAL_VAULT_READONLY=1` — omit `vault_update` and `vault_research` registration.
 - `WH_SESSION_ROLE=task` — always omit both writes, even if the read-only flag is
   absent or `0`. PM, orchestrator, and ordinary sessions retain writes unless

@@ -169,7 +169,9 @@ function errorDetail(payload: JsonPayload): string {
   return (text || "empty response body").slice(0, MAX_ERROR_BODY_CHARS);
 }
 
-async function request(
+type RawResponse = { body: string; headers: Headers };
+
+async function requestRaw(
   method: "GET" | "POST",
   endpoint:
     | "/v1/read"
@@ -181,7 +183,8 @@ async function request(
   body: unknown,
   signal?: AbortSignal,
   idempotencyKey?: string,
-): Promise<JsonPayload> {
+  accept = "application/json",
+): Promise<RawResponse> {
   const { baseUrl, tokenFile } = remoteConfig();
   const token = await bearerToken(tokenFile);
   const controller = new AbortController();
@@ -196,7 +199,7 @@ async function request(
 
   try {
     const headers: Record<string, string> = {
-      accept: "application/json",
+      accept,
       authorization: `Bearer ${token}`,
     };
     if (body !== undefined) headers["content-type"] = "application/json";
@@ -231,19 +234,30 @@ async function request(
       throw new Error(`Remote Vault network error while reading the response: ${detail}`);
     }
 
-    const payload = parsePayload(responseBody);
     if (!response.ok) {
+      const payload = parsePayload(responseBody);
       throw new RemoteVaultHttpError(
         response.status,
         payload,
         `Remote Vault ${method} ${endpoint} failed with HTTP ${response.status}: ${errorDetail(payload)}`,
       );
     }
-    return payload;
+    return { body: responseBody, headers: response.headers };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abortFromCaller);
   }
+}
+
+async function request(
+  method: "GET" | "POST",
+  endpoint: Parameters<typeof requestRaw>[1],
+  body: unknown,
+  signal?: AbortSignal,
+  idempotencyKey?: string,
+): Promise<JsonPayload> {
+  const { body: responseBody } = await requestRaw(method, endpoint, body, signal, idempotencyKey);
+  return parsePayload(responseBody);
 }
 
 async function submitUpdate(args: unknown, signal?: AbortSignal): Promise<JsonPayload> {
@@ -467,16 +481,17 @@ async function summarizeWithSmolModel(
   compactExcerpts: string,
   ctx: RuntimeContext | undefined,
   signal?: AbortSignal,
+  preferredModel = "@smol",
 ): Promise<{ text: string; modelLabel: string } | undefined> {
   const resolver = ctx?.models?.resolve;
   const registry = ctx?.modelRegistry;
   if (!resolver || !registry) return undefined;
 
-  const model = resolver("@smol") ?? resolver("@tiny");
+  const model = resolver(preferredModel) ?? resolver("@smol") ?? resolver("@tiny");
   if (!model) return undefined;
 
   const modelLabel =
-    model.provider && model.id ? `${model.provider}/${model.id}` : model.id ?? "@smol";
+    model.provider && model.id ? `${model.provider}/${model.id}` : model.id ?? preferredModel;
   const promptContext = {
     systemPrompt: VAULT_SUMMARY_SYSTEM_PROMPT,
     messages: [
@@ -597,6 +612,18 @@ export function formatJobStatusResult(payload: JsonPayload): string {
   return lines.join("\n");
 }
 
+function summaryMode(): string {
+  return process.env.LOCAL_VAULT_SUMMARY_MODEL?.trim() || "server";
+}
+
+function plainSources(text: string): string {
+  const seen = new Map<string, string>();
+  for (const match of text.matchAll(/^\[(N\d+)(?:\.E\d+)?\]\s+"([^"]+)"/gm)) {
+    if (!seen.has(match[1])) seen.set(match[1], match[2]);
+  }
+  return [...seen].map(([id, path]) => `[${id}] ${path}`).join("\n");
+}
+
 function formattedToolResult(text: string, payload: JsonPayload) {
   return {
     content: [{ type: "text" as const, text }],
@@ -655,46 +682,62 @@ export default function remoteVault(pi: ExtensionAPI): void {
     ),
     async execute(_toolCallId, args, signal, _onUpdate, ctx) {
       const detail: ReadDetail = args.detail ?? "default";
-      const searchBudget = detail === "detailed" ? "thorough" : "default";
-      const payload = await request(
+      const mode = summaryMode();
+      const serverSide = mode === "server";
+      const wireDetail: ReadDetail = serverSide
+        ? detail
+        : detail === "detailed"
+          ? "detailed"
+          : "default";
+      const { body: text, headers } = await requestRaw(
         "POST",
         "/v1/read",
-        { query: args.question, searchBudget },
+        {
+          query: args.question,
+          searchBudget: detail === "detailed" ? "thorough" : "default",
+          detail: wireDetail,
+        },
         signal,
+        undefined,
+        "text/plain",
       );
+      const meta: { [key: string]: JsonPayload } = {};
+      const retrievalId = headers.get("x-retrieval-id");
+      const requestId = headers.get("x-request-id");
+      if (retrievalId) meta.retrievalId = retrievalId;
+      if (requestId) meta.requestId = requestId;
 
-      const compactText = formatReadResult(payload);
-      if (detail !== "summary" || !isObject(payload)) {
-        return formattedToolResult(compactText, payload);
-      }
-
-      const { parts } = collectReadStructure(payload);
-      if (parts.length === 0) {
-        return formattedToolResult(compactText, payload);
+      const sources = plainSources(text);
+      if (serverSide || detail !== "summary" || sources.length === 0) {
+        return formattedToolResult(text, meta);
       }
 
       try {
         const summarized = await summarizeWithSmolModel(
           args.question,
-          compactText,
+          text,
           ctx as unknown as RuntimeContext | undefined,
           signal,
+          mode,
         );
         if (summarized) {
+          const header = retrievalId
+            ? `Retrieval: ${retrievalId} (summary via ${summarized.modelLabel})\n\n`
+            : "";
           return formattedToolResult(
-            formatSummaryResult(payload, summarized.text, summarized.modelLabel),
-            payload,
+            `${header}${summarized.text}\n\nSources:\n${sources}`,
+            meta,
           );
         }
         return formattedToolResult(
-          `${compactText}\n\n(Note: summary model @smol was unavailable; returned compact default excerpts.)`,
-          payload,
+          `${text}\n\n(Note: summary model ${mode} was unavailable; returned compact default excerpts.)`,
+          meta,
         );
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         return formattedToolResult(
-          `${compactText}\n\n(Note: summary generation failed: ${reason}; returned compact default excerpts.)`,
-          payload,
+          `${text}\n\n(Note: summary generation failed: ${reason}; returned compact default excerpts.)`,
+          meta,
         );
       }
     },

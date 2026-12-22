@@ -43,6 +43,7 @@ const environmentKeys = [
   "LOCAL_VAULT_URL",
   "LOCAL_VAULT_TOKEN_FILE",
   "LOCAL_VAULT_TAILNET_DNS_SUFFIX",
+  "LOCAL_VAULT_SUMMARY_MODEL",
 ];
 const originalEnvironment = Object.fromEntries(
   environmentKeys.map((key) => [key, process.env[key]]),
@@ -50,6 +51,7 @@ const originalEnvironment = Object.fromEntries(
 beforeEach(() => {
   delete process.env.WH_SESSION_ROLE;
   delete process.env.LOCAL_VAULT_READONLY;
+  delete process.env.LOCAL_VAULT_SUMMARY_MODEL;
 });
 afterEach(() => {
   for (const key of environmentKeys) restoreEnv(key, originalEnvironment[key]);
@@ -145,36 +147,15 @@ test("sends exact read, get, update, and research requests and returns compact t
     }
     if (url.endsWith("/v1/read")) {
       return new Response(
-        JSON.stringify({
-          schemaVersion: "local-vault.read.v2",
-          retrievalId: "11111111-1111-4111-8111-111111111111",
-          searchBudget: (body as { searchBudget?: string })?.searchBudget ?? "default",
-          candidates: [
-            {
-              nodeId: "N001",
-              path: "projects/local-vault/deployment.md",
-              includedPercent: 40,
-              noteTokens: 1200,
-              maxBm25: 19.5,
-              maxCosine: 0.78,
-              evidenceOmittedByBudget: false,
-            },
-          ],
-          evidence: {
-            text: "duplicate text that must not appear twice",
-            parts: [
-              {
-                partId: "N001.E01",
-                nodeId: "N001",
-                priority: 3,
-                relevance: 0.9123,
-                text: "<!-- path: projects/local-vault/deployment.md; status: verified; updated: 2026-12-19 -->\n## Runtime\nUses llama.cpp d1-2B-Q8_0.",
-              },
-            ],
+        "Retrieval: 11111111-1111-4111-8111-111111111111\n\n[N001.E01] \"projects/local-vault/deployment.md\":1-5 (relevance: 0.91)\nUses llama.cpp d1-2B-Q8_0.",
+        {
+          status: 200,
+          headers: {
+            "content-type": "text/plain",
+            "x-retrieval-id": "11111111-1111-4111-8111-111111111111",
+            "x-request-id": "req-1",
           },
-          warnings: [],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
+        },
       );
     }
     if (url.endsWith("/v1/get")) {
@@ -255,8 +236,17 @@ test("sends exact read, get, update, and research requests and returns compact t
       "http://127.0.0.1:8088/v1/research",
     ],
   );
-  assert.deepEqual(requests[0].body, { query: "q", searchBudget: "default" });
-  assert.deepEqual(requests[1].body, { query: "q", searchBudget: "thorough" });
+  assert.deepEqual(requests[0].body, {
+    query: "q",
+    searchBudget: "default",
+    detail: "default",
+  });
+  assert.deepEqual(requests[1].body, {
+    query: "q",
+    searchBudget: "thorough",
+    detail: "detailed",
+  });
+  assert.equal(new Headers(requests[0].init.headers).get("accept"), "text/plain");
   assert.deepEqual(requests[2].body, {
     retrievalId: "11111111-1111-4111-8111-111111111111",
     nodeId: "N001",
@@ -282,20 +272,15 @@ test("sends exact read, get, update, and research requests and returns compact t
     compatibilityHeaders.get("x-idempotency-key"),
   );
 
-  // Verify compact read formatting strips BM25/cosine/duplication and exposes d1 relevance
-  const readText = readDefaultRes?.content[0].text ?? "";
-  assert.ok(readText.includes("retrieval: 11111111-1111-4111-8111-111111111111"));
-  assert.ok(
-    readText.includes(
-      "--- [N001] projects/local-vault/deployment.md | relevance: 0.91 | verified | updated: 2026-12-19 | partial (40% of note) ---",
-    ),
+  // Server-side plain text is returned verbatim; ids come from response headers
+  assert.equal(
+    readDefaultRes?.content[0].text,
+    'Retrieval: 11111111-1111-4111-8111-111111111111\n\n[N001.E01] "projects/local-vault/deployment.md":1-5 (relevance: 0.91)\nUses llama.cpp d1-2B-Q8_0.',
   );
-  assert.ok(readText.includes("Uses llama.cpp d1-2B-Q8_0."));
-  assert.ok(!readText.includes("maxBm25"));
-  assert.ok(!readText.includes("duplicate text"));
-  assert.ok(readText.includes("vault_get"));
-  // Raw rich JSON is preserved on details
-  assert.equal((readDetailedRes?.details as { searchBudget?: string })?.searchBudget, "thorough");
+  assert.deepEqual(readDefaultRes?.details, {
+    retrievalId: "11111111-1111-4111-8111-111111111111",
+    requestId: "req-1",
+  });
 
   // Verify raw markdown vault_get formatting
   const getText = getRes?.content[0].text ?? "";
@@ -311,59 +296,80 @@ test("sends exact read, get, update, and research requests and returns compact t
   assert.equal(researchRes?.content[0].text, "job: job-123 | state: queued");
 });
 
-test('detail="summary" pipes default excerpts through @smol and cites sources', async () => {
+test('detail="summary" defaults to server-side summary and sends no client LLM call', async () => {
   const directory = await mkdtemp(join(tmpdir(), "pi-local-vault-summary-"));
   const tokenFile = join(directory, "token");
   await writeFile(tokenFile, "test-token\n", "utf8");
   process.env.LOCAL_VAULT_URL = "http://127.0.0.1:8088";
   process.env.LOCAL_VAULT_TOKEN_FILE = tokenFile;
-
   const tools = new Map<string, RegisteredTool>();
-  localVault({
-    registerTool(tool: RegisteredTool) {
-      tools.set(tool.name, tool);
-    },
-  } as never);
+  localVault({ registerTool: (tool: RegisteredTool) => tools.set(tool.name, tool) } as never);
 
+  const bodies: unknown[] = [];
+  const accepts: Array<string | null> = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () =>
-    new Response(
-      JSON.stringify({
-        schemaVersion: "local-vault.read.v2",
-        retrievalId: "22222222-2222-4222-8222-222222222222",
-        searchBudget: "default",
-        candidates: [
-          {
-            nodeId: "N002",
-            path: "projects/local-vault/deployment.md",
-            includedPercent: 55,
-          },
-        ],
-        evidence: {
-          text: "",
-          parts: [
-            {
-              partId: "N002.E01",
-              nodeId: "N002",
-              priority: 3,
-              relevance: 0.87,
-              text: "## Runtime\nRuns LiquidAI/d1-2B-GGUF:Q8_0 on llama.cpp with n_slots=1.",
-            },
-          ],
-        },
-        warnings: [],
-      }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    )) as typeof fetch;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    accepts.push(new Headers(init?.headers).get("accept"));
+    return new Response("Retrieval: r\n\nServer summary [N002].\n\nSources:\n[N002] a.md", {
+      status: 200,
+      headers: { "x-retrieval-id": "r" },
+    });
+  }) as typeof fetch;
+  let completeCalls = 0;
+  const ctx = {
+    models: { resolve: () => ({ id: "m" }) },
+    modelRegistry: { complete: async () => (completeCalls++, { content: [] }) },
+  };
+  try {
+    const result = await tools.get("vault_read")?.execute(
+      "s1",
+      { question: "Q?", detail: "summary" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.deepEqual(bodies[0], { query: "Q?", searchBudget: "default", detail: "summary" });
+    assert.equal(accepts[0], "text/plain");
+    assert.equal(completeCalls, 0);
+    assert.ok(result?.content[0].text.includes("Server summary [N002]."));
+    assert.deepEqual(result?.details, { retrievalId: "r" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
+test("LOCAL_VAULT_SUMMARY_MODEL override fetches default plain text and distills client-side", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-local-vault-summary-"));
+  const tokenFile = join(directory, "token");
+  await writeFile(tokenFile, "test-token\n", "utf8");
+  process.env.LOCAL_VAULT_URL = "http://127.0.0.1:8088";
+  process.env.LOCAL_VAULT_TOKEN_FILE = tokenFile;
+  process.env.LOCAL_VAULT_SUMMARY_MODEL = "@tiny";
+  const tools = new Map<string, RegisteredTool>();
+  localVault({ registerTool: (tool: RegisteredTool) => tools.set(tool.name, tool) } as never);
+
+  const bodies: unknown[] = [];
+  const accepts: Array<string | null> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    accepts.push(new Headers(init?.headers).get("accept"));
+    return new Response(
+      'Retrieval: 22222222-2222-4222-8222-222222222222\n\n[N002.E01] "projects/local-vault/deployment.md":3-9 (relevance: 0.87)\nRuns LiquidAI/d1-2B-GGUF:Q8_0.',
+      { status: 200, headers: { "x-retrieval-id": "22222222-2222-4222-8222-222222222222" } },
+    );
+  }) as typeof fetch;
+
+  let resolvedSpec = "";
   let capturedSystemPrompt = "";
   let capturedUserPrompt = "";
   let capturedMaxTokens = 0;
-  const fakeCtx = {
+  const makeCtx = (behavior: "ok" | "throw") => ({
     models: {
       resolve(spec: string) {
-        if (spec === "@smol") return { provider: "stencil", id: "deepseek-v4.1-flash" };
-        return undefined;
+        resolvedSpec ||= spec;
+        return { provider: "stencil", id: "deepseek-v4.1-flash" };
       },
     },
     modelRegistry: {
@@ -372,62 +378,66 @@ test('detail="summary" pipes default excerpts through @smol and cites sources', 
         context: { systemPrompt: string; messages: Array<{ content: string }> },
         options: { maxTokens?: number },
       ) {
+        if (behavior === "throw") throw new Error("boom");
         capturedSystemPrompt = context.systemPrompt;
         capturedUserPrompt = context.messages[0].content;
         capturedMaxTokens = options.maxTokens ?? 0;
         return {
           stopReason: "stop",
-          content: [
-            {
-              type: "text",
-              text: "Personal Local Vault runs LiquidAI/d1-2B-GGUF:Q8_0 on llama.cpp with n_slots=1 [N002].",
-            },
-          ],
+          content: [{ type: "text", text: "Runs LiquidAI/d1-2B-GGUF:Q8_0 [N002]." }],
         };
       },
     },
-  };
+  });
 
   try {
     const result = await tools.get("vault_read")?.execute(
       "sum1",
-      { question: "Which model runs Local Vault?", detail: "summary" },
+      { question: "Which model?", detail: "summary" },
       undefined,
       undefined,
-      fakeCtx,
+      makeCtx("ok"),
     );
     const text = result?.content[0].text ?? "";
+    assert.deepEqual(bodies[0], { query: "Which model?", searchBudget: "default", detail: "default" });
+    assert.equal(accepts[0], "text/plain");
+    assert.equal(resolvedSpec, "@tiny");
     assert.equal(capturedSystemPrompt, VAULT_SUMMARY_SYSTEM_PROMPT);
     assert.equal(capturedMaxTokens, 2500);
-    assert.ok(capturedUserPrompt.includes("Which model runs Local Vault?"));
-    assert.ok(capturedUserPrompt.includes("LiquidAI/d1-2B-GGUF:Q8_0"));
+    assert.ok(capturedUserPrompt.includes("Which model?"));
+    assert.ok(capturedUserPrompt.includes("Runs LiquidAI/d1-2B-GGUF:Q8_0."));
     assert.ok(
       text.includes(
-        "retrieval: 22222222-2222-4222-8222-222222222222 (summary via stencil/deepseek-v4.1-flash)",
+        "Retrieval: 22222222-2222-4222-8222-222222222222 (summary via stencil/deepseek-v4.1-flash)",
       ),
     );
-    assert.ok(text.includes("Personal Local Vault runs LiquidAI/d1-2B-GGUF:Q8_0"));
-    assert.ok(text.includes("- [N002] projects/local-vault/deployment.md (relevance: 0.87)"));
+    assert.ok(text.includes("Runs LiquidAI/d1-2B-GGUF:Q8_0 [N002]."));
+    assert.ok(text.endsWith("Sources:\n[N002] projects/local-vault/deployment.md"));
 
-    const truncatedCtx = {
-      models: { resolve: () => ({ provider: "stencil", id: "deepseek-v4.1-flash" }) },
-      modelRegistry: {
-        complete: async () => ({
-          stopReason: "length",
-          content: [{ type: "text", text: "Partial summary text" }],
-        }),
-      },
-    };
-    const truncated = await tools.get("vault_read")?.execute(
-      "call-summary-trunc",
-      { question: "Which model runs Local Vault?", detail: "summary" },
+    // Fails open to the plain-text excerpts.
+    const failed = await tools.get("vault_read")?.execute(
+      "sum2",
+      { question: "Which model?", detail: "summary" },
       undefined,
       undefined,
-      truncatedCtx,
+      makeCtx("throw"),
     );
-    const truncText = truncated?.content[0].text ?? "";
-    assert.ok(truncText.includes("Partial summary text"));
-    assert.ok(truncText.includes("summary truncated at output token limit"));
+    const failedText = failed?.content[0].text ?? "";
+    assert.ok(failedText.includes("summary generation failed: boom"));
+    assert.ok(failedText.includes("Runs LiquidAI/d1-2B-GGUF:Q8_0."));
+
+    // Non-summary details are returned directly with no client LLM involvement.
+    capturedUserPrompt = "";
+    const detailed = await tools.get("vault_read")?.execute(
+      "sum3",
+      { question: "Which model?", detail: "detailed" },
+      undefined,
+      undefined,
+      makeCtx("ok"),
+    );
+    assert.deepEqual(bodies[2], { query: "Which model?", searchBudget: "thorough", detail: "detailed" });
+    assert.equal(capturedUserPrompt, "");
+    assert.ok(detailed?.content[0].text.startsWith("Retrieval: 2222"));
   } finally {
     globalThis.fetch = originalFetch;
   }
